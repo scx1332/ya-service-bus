@@ -52,6 +52,8 @@ Unregister a service from the bus. No longer receive calls.
 Call a service registered on the bus and wait for the reply. Every service call
 has an ID, called service's address (name), and call data. Reply from the service
 will be returned in one or more `CallReply` messages containing call request ID.
+The caller of a call with many replies controls how much its handler may send:
+see [flow control](docs/flow-control.md).
 
 ##### Subscribe
 Subscribe to a broadcast topic in order to receive all messages published for

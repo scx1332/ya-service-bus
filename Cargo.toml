@@ -44,7 +44,13 @@ async-stream = { workspace = true }
 env_logger = { workspace = true }
 serde_json = { workspace = true }
 structopt = { workspace = true }
+tempfile = "3"
 tokio-stream = { workspace = true }
+ya-sb-router = { path = "crates/router" }
+# The bus as it was before flow control of streams, to test against (tests/flow_control_compat.rs).
+ya-service-bus-old = { package = "ya-service-bus", git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
+ya-sb-router-old = { package = "ya-sb-router", git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
+ya-sb-proto-old = { package = "ya-sb-proto", git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
 
 [workspace]
 members = ["crates/*"]

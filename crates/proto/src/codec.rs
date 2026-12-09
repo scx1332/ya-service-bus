@@ -78,7 +78,9 @@ into_packet! {
     BroadcastRequest,
     BroadcastReply,
     Ping,
-    Pong
+    Pong,
+    CallCredit,
+    CallCancel
 }
 
 fn decode_header(src: &mut bytes::BytesMut) -> Result<Option<u32>, ProtocolError> {

@@ -1,6 +1,6 @@
 #![allow(clippy::map_entry)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -61,6 +61,44 @@ pub struct ForwardCallRequest {
     reply_to: ReplySender,
 }
 
+/// More credit from the caller of a stream under flow control, for the
+/// connection of its handler (see `docs/flow-control.md`).
+#[derive(Message)]
+#[rtype("()")]
+pub struct ForwardCallCredit {
+    request_id: String,
+    credit: u32,
+}
+
+/// The caller of a stream that asked for flow control gave it up, or is gone.
+#[derive(Message)]
+#[rtype("()")]
+pub struct ForwardCallCancel {
+    request_id: String,
+}
+
+/// A call forwarded to the peer of a connection, waiting for its replies.
+struct PendingCall {
+    reply_to: ReplySender,
+    /// Set for a stream under flow control: what the handler may still
+    /// send. It may send while this is above zero.
+    credit: Option<i64>,
+    /// Credit not passed on to the handler yet, as its connection is congested.
+    unsent_credit: u32,
+}
+
+fn failure(request_id: String, message: &str, flow_control: bool) -> CallReply {
+    let mut reply = CallReply {
+        request_id,
+        data: message.as_bytes().to_vec(),
+        flow_control,
+        ..Default::default()
+    };
+    reply.set_code(CallReplyCode::ServiceFailure);
+    reply.set_reply_type(CallReplyType::Full);
+    reply
+}
+
 pub struct Connection<
     W: Sink<GsbMessage, Error = ProtocolError> + Unpin + 'static,
     ConnInfo: Debug + Unpin + 'static,
@@ -71,12 +109,18 @@ pub struct Connection<
     router: RouterRef<W, ConnInfo>,
     services: HashSet<String>,
     output: writer::SinkWrite<GsbMessage, W>,
-    reply_map: BTreeMap<String, ReplySender>,
+    reply_map: BTreeMap<String, PendingCall>,
     reply_to: ReplySender,
-    hold_queue: Vec<(GsbMessage, oneshot::Sender<()>)>,
+    hold_queue: VecDeque<(GsbMessage, oneshot::Sender<()>)>,
     topic_map: BTreeMap<String, SpawnHandle>,
     conn_info: ConnInfo,
     last_packet: Instant,
+    /// The peer supports flow control of streaming replies.
+    flow_control: bool,
+    /// Calls of the peer that asked for flow control, and where they went.
+    streams: BTreeMap<String, Addr<Self>>,
+    /// Calls in `reply_map` with credit to pass on once the output drains.
+    credit_backlog: Vec<String>,
 }
 
 impl<
@@ -111,8 +155,8 @@ impl<
             let dead_replies: Vec<_> = act
                 .reply_map
                 .iter()
-                .filter_map(|(request_id, replay_addr)| {
-                    if !replay_addr.is_closed() {
+                .filter_map(|(request_id, pending)| {
+                    if !pending.reply_to.is_closed() {
                         None
                     } else {
                         Some(request_id.clone())
@@ -120,18 +164,27 @@ impl<
                 })
                 .collect();
             for request_id in dead_replies {
-                let _ = act.reply_map.remove(&request_id);
+                let pending = act.reply_map.remove(&request_id);
                 log::debug!(
                     "[{:?}] removing dead reply map for {}",
                     act.conn_info,
                     request_id
                 );
+                // Its caller is gone; a handler under flow control is told.
+                if pending.is_some_and(|pending| pending.credit.is_some()) {
+                    act.output
+                        .write(GsbMessage::CallCancel(CallCancel { request_id }));
+                }
             }
         });
     }
 
     fn stopped(&mut self, ctx: &mut Self::Context) {
         self.cleanup(ctx);
+        self.fail_pending_calls();
+        for (request_id, handler) in std::mem::take(&mut self.streams) {
+            handler.do_send(ForwardCallCancel { request_id });
+        }
     }
 }
 
@@ -163,6 +216,30 @@ where
         }
     }
 
+    /// Calls forwarded to this connection that will not get a reply any more
+    /// end with an error at their callers, instead of waiting for good.
+    fn fail_pending_calls(&mut self) {
+        for (request_id, pending) in std::mem::take(&mut self.reply_map) {
+            let call_reply = failure(request_id, "lost connection", pending.credit.is_some());
+            let _ = pending.reply_to.send(ForwardCallResponse { call_reply });
+        }
+    }
+
+    /// Ends a stream whose handler sent a reply it had no credit for.
+    fn overrun(&mut self, request_id: String, reply_to: ReplySender) {
+        let _ = self.reply_map.remove(&request_id);
+        log::warn!(
+            "[{:?}] call {}: reply without credit, ending the stream",
+            self.conn_info,
+            request_id
+        );
+        let message = "flow control: reply without credit";
+        let call_reply = failure(request_id.clone(), message, true);
+        let _ = reply_to.send(ForwardCallResponse { call_reply });
+        self.output
+            .write(GsbMessage::CallCancel(CallCancel { request_id }));
+    }
+
     fn send_reply(&mut self, reply: impl Into<GsbMessage>, _ctx: &mut <Self as Actor>::Context) {
         self.output.write(reply.into());
         log::trace!(
@@ -174,12 +251,19 @@ where
 
     fn handle_call_request(
         &mut self,
-        call_request: CallRequest,
+        mut call_request: CallRequest,
         _ctx: &mut <Self as Actor>::Context,
     ) -> impl Future<Output = Result<(), CallReply>> + 'static {
         let request_id = call_request.request_id.clone();
+        // Flow control is for a caller that announced it.
+        if !self.flow_control {
+            call_request.credit = 0;
+        }
 
         if let Some(dst) = { self.router.read().resolve_node(&call_request.address) } {
+            if call_request.credit > 0 {
+                let _ = self.streams.insert(request_id.clone(), dst.clone());
+            }
             let reply_to = self.reply_to.clone();
             let msg = ForwardCallRequest {
                 call_request,
@@ -243,21 +327,69 @@ where
 
     fn handle_call_reply(
         &mut self,
-        call_reply: CallReply,
+        mut call_reply: CallReply,
         _ctx: &mut <Self as Actor>::Context,
     ) -> impl Future<Output = Result<(), String>> + 'static {
-        if let Some(dst) = match call_reply.reply_type() {
-            CallReplyType::Full => self.reply_map.remove(&call_reply.request_id),
-            CallReplyType::Partial => self.reply_map.get(&call_reply.request_id).cloned(),
-        } {
-            let request_id = call_reply.request_id.clone();
-            match dst.send(ForwardCallResponse { call_reply }) {
-                Err(_) => future::err(format!("unable to send reply {}, canceled", request_id)),
-                Ok(_) => future::ok(()),
+        // The entry of a call goes with its last reply.
+        let mut ended;
+        let pending = match call_reply.reply_type() {
+            CallReplyType::Full => {
+                ended = self.reply_map.remove(&call_reply.request_id);
+                ended.as_mut()
             }
+            CallReplyType::Partial => self.reply_map.get_mut(&call_reply.request_id),
+        };
+        let pending = match pending {
+            Some(pending) => pending,
+            None => {
+                log::debug!("received unmatched reply {}", call_reply.request_id);
+                return future::ok(());
+            }
+        };
+        match pending.credit.as_mut() {
+            Some(credit) if *credit > 0 => *credit -= flow::cost(&call_reply),
+            Some(_) => {
+                let reply_to = pending.reply_to.clone();
+                self.overrun(call_reply.request_id, reply_to);
+                return future::ok(());
+            }
+            None => (),
+        }
+        call_reply.flow_control = pending.credit.is_some();
+        let request_id = call_reply.request_id.clone();
+        match pending.reply_to.send(ForwardCallResponse { call_reply }) {
+            Err(_) => future::err(format!("unable to send reply {}, canceled", request_id)),
+            Ok(_) => future::ok(()),
+        }
+    }
+
+    /// Passes credit on to the handler of a stream, unless its connection
+    /// is congested: then the credit waits, as one message per stream.
+    fn grant_credit(&mut self, request_id: String, credit: u32) {
+        let pending = match self.reply_map.get_mut(&request_id) {
+            Some(pending) => pending,
+            None => return,
+        };
+        let credit = match pending.credit.as_mut() {
+            // The handler's credit stays within the largest window.
+            Some(left) => {
+                let credit = (credit as i64).min(flow::MAX_WINDOW as i64 - *left).max(0);
+                *left += credit;
+                credit as u32
+            }
+            None => return,
+        };
+        if credit == 0 {
+            return;
+        }
+        if pending.unsent_credit > 0 {
+            pending.unsent_credit = pending.unsent_credit.saturating_add(credit);
+        } else if self.output.buffer_len() < self.config.high_buffer_mark() {
+            let msg = CallCredit { request_id, credit };
+            self.output.write(GsbMessage::CallCredit(msg));
         } else {
-            log::debug!("received unmatched reply {}", call_reply.request_id);
-            future::ok(())
+            pending.unsent_credit = credit;
+            self.credit_backlog.push(request_id);
         }
     }
 
@@ -272,7 +404,7 @@ where
             Box::pin(future::ok(()))
         } else {
             let (tx, rx) = oneshot::channel();
-            self.hold_queue.push((msg, tx));
+            self.hold_queue.push_back((msg, tx));
             log::trace!("[{:?}] queue {}", self.conn_info, self.hold_queue.len());
             rx.boxed_local()
         }
@@ -317,6 +449,9 @@ pub fn connection<
             conn_info,
             output,
             last_packet: Instant::now(),
+            flow_control: false,
+            streams: Default::default(),
+            credit_backlog: Default::default(),
         }
     })
 }
@@ -357,11 +492,27 @@ impl<
                         .into_actor(self)
                         .then(|r, act, ctx| {
                             if let Err(error_reply) = r {
+                                let _ = act.streams.remove(&error_reply.request_id);
                                 act.send_reply(error_reply, ctx);
                             }
                             fut::ready(())
                         }),
                 );
+            }
+            GsbMessage::CallCredit(call_credit) => {
+                if let Some(handler) = self.streams.get(&call_credit.request_id) {
+                    handler.do_send(ForwardCallCredit {
+                        request_id: call_credit.request_id,
+                        credit: call_credit.credit,
+                    });
+                }
+            }
+            GsbMessage::CallCancel(call_cancel) => {
+                if let Some(handler) = self.streams.remove(&call_cancel.request_id) {
+                    handler.do_send(ForwardCallCancel {
+                        request_id: call_cancel.request_id,
+                    });
+                }
             }
             GsbMessage::CallReply(call_reply) => {
                 return Box::pin(
@@ -481,6 +632,7 @@ impl<
                     log::error!("[{:?}] duplicate hello send", self.conn_info);
                     ctx.stop();
                 } else {
+                    self.flow_control = flow::supported(&hello_request);
                     let instance_id: IdBytes = hello_request.instance_id.into();
                     self.instance_id = Some(instance_id.clone());
                     log::debug!(
@@ -544,17 +696,33 @@ impl<
     > EmptyBufferHandler for Connection<W, ConnInfo>
 {
     fn buffer_empty(&mut self, _ctx: &mut Self::Context) {
+        for request_id in std::mem::take(&mut self.credit_backlog) {
+            let unsent = match self.reply_map.get_mut(&request_id) {
+                Some(pending) => std::mem::take(&mut pending.unsent_credit),
+                None => 0,
+            };
+            if unsent > 0 {
+                let credit = CallCredit {
+                    request_id,
+                    credit: unsent,
+                };
+                self.output.write(GsbMessage::CallCredit(credit));
+            }
+        }
         if self.hold_queue.is_empty() {
             return;
         }
 
         log::trace!("[{:?}] empty buffer", self.conn_info);
-        for (msg, tx) in self
-            .hold_queue
-            .drain(..)
-            .filter(|(_msg, tx)| !tx.is_canceled())
-            .take(self.config.high_buffer_mark())
-        {
+        // Up to the mark; the rest stays queued for the next empty buffer.
+        while self.output.buffer_len() < self.config.high_buffer_mark() {
+            let (msg, tx) = match self.hold_queue.pop_front() {
+                Some(held) => held,
+                None => break,
+            };
+            if tx.is_canceled() {
+                continue;
+            }
             self.output.write(msg);
             if tx.send(()).is_err() {
                 log::error!("[{:?}] failed to notify sender", self.conn_info);
@@ -578,6 +746,9 @@ where
         msg: ForwardCallResponse,
         ctx: &mut Self::Context,
     ) -> Pin<Box<dyn ActorFuture<Self, Output = ()>>> {
+        if !self.streams.is_empty() && msg.call_reply.reply_type() == CallReplyType::Full {
+            let _ = self.streams.remove(&msg.call_reply.request_id);
+        }
         self.send_message(GsbMessage::CallReply(msg.call_reply), ctx)
             .map(|_| ())
             .into_actor(self)
@@ -624,11 +795,28 @@ where
 {
     type Result = ResponseFuture<Result<(), oneshot::Canceled>>;
 
-    fn handle(&mut self, msg: ForwardCallRequest, ctx: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, mut msg: ForwardCallRequest, ctx: &mut Self::Context) -> Self::Result {
+        // Flow control takes a handler that knows about it; any other gets
+        // the request as it always was.
+        if !self.flow_control || msg.call_request.no_reply {
+            msg.call_request.credit = 0;
+        }
+        let credit = match msg.call_request.credit.min(flow::MAX_WINDOW) {
+            0 => None,
+            credit => {
+                msg.call_request.credit = credit;
+                Some(credit as i64)
+            }
+        };
+        let pending = PendingCall {
+            reply_to: msg.reply_to,
+            credit,
+            unsent_credit: 0,
+        };
         if !msg.call_request.no_reply
             && self
                 .reply_map
-                .insert(msg.call_request.request_id.clone(), msg.reply_to)
+                .insert(msg.call_request.request_id.clone(), pending)
                 .is_some()
         {
             log::warn!(
@@ -638,5 +826,35 @@ where
             );
         }
         self.send_message(GsbMessage::CallRequest(msg.call_request), ctx)
+    }
+}
+
+impl<S, ConnInfo> Handler<ForwardCallCredit> for Connection<S, ConnInfo>
+where
+    S: Sink<GsbMessage, Error = ProtocolError> + Unpin + 'static,
+    ConnInfo: Debug + Unpin + 'static,
+{
+    type Result = ();
+
+    fn handle(&mut self, msg: ForwardCallCredit, _ctx: &mut Self::Context) -> Self::Result {
+        self.grant_credit(msg.request_id, msg.credit)
+    }
+}
+
+impl<S, ConnInfo> Handler<ForwardCallCancel> for Connection<S, ConnInfo>
+where
+    S: Sink<GsbMessage, Error = ProtocolError> + Unpin + 'static,
+    ConnInfo: Debug + Unpin + 'static,
+{
+    type Result = ();
+
+    fn handle(&mut self, msg: ForwardCallCancel, _ctx: &mut Self::Context) -> Self::Result {
+        // Only a handler under flow control can be told.
+        let request_id = msg.request_id;
+        if matches!(self.reply_map.get(&request_id), Some(pending) if pending.credit.is_some()) {
+            let _ = self.reply_map.remove(&request_id);
+            self.output
+                .write(GsbMessage::CallCancel(CallCancel { request_id }));
+        }
     }
 }

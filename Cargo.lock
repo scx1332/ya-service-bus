@@ -2757,6 +2757,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ya-sb-proto"
+version = "0.6.2"
+source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+dependencies = [
+ "bytes",
+ "directories",
+ "prost",
+ "prost-build",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "ya-sb-router"
 version = "0.6.4"
 dependencies = [
@@ -2794,8 +2809,42 @@ dependencies = [
  "ubyte",
  "url",
  "uuid",
- "ya-sb-proto",
- "ya-sb-util",
+ "ya-sb-proto 0.6.2",
+ "ya-sb-util 0.5.1",
+]
+
+[[package]]
+name = "ya-sb-router"
+version = "0.6.4"
+source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+dependencies = [
+ "actix",
+ "actix-files",
+ "actix-rt",
+ "actix-server",
+ "actix-service",
+ "actix-web",
+ "actix_derive",
+ "anyhow",
+ "bitflags 1.3.2",
+ "chrono",
+ "futures",
+ "hex",
+ "lazy_static",
+ "libc",
+ "log",
+ "parking_lot 0.11.2",
+ "pin-project 1.1.5",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "url",
+ "uuid",
+ "ya-sb-proto 0.6.2 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
+ "ya-sb-util 0.5.1 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
 ]
 
 [[package]]
@@ -2811,6 +2860,18 @@ dependencies = [
  "ring",
  "rustls",
  "sha2",
+]
+
+[[package]]
+name = "ya-sb-util"
+version = "0.5.1"
+source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+dependencies = [
+ "actix",
+ "bitflags 1.3.2",
+ "futures",
+ "pin-project 0.4.30",
+ "ring",
 ]
 
 [[package]]
@@ -2832,6 +2893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "structopt",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2840,8 +2902,36 @@ dependencies = [
  "url",
  "uuid",
  "ya-packet-trace",
- "ya-sb-proto",
- "ya-sb-util",
+ "ya-sb-proto 0.6.2",
+ "ya-sb-proto 0.6.2 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
+ "ya-sb-router 0.6.4",
+ "ya-sb-router 0.6.4 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
+ "ya-sb-util 0.5.1",
+ "ya-service-bus 0.7.3 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
+]
+
+[[package]]
+name = "ya-service-bus"
+version = "0.7.3"
+source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+dependencies = [
+ "actix",
+ "flexbuffers",
+ "futures",
+ "lazy_static",
+ "log",
+ "miniz_oxide 0.5.4",
+ "rand 0.8.5",
+ "semver 0.11.0",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "ya-packet-trace",
+ "ya-sb-proto 0.6.2 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
+ "ya-sb-util 0.5.1 (git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276)",
 ]
 
 [[package]]

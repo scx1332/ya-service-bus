@@ -47,6 +47,11 @@ message Packet {
 
     Ping ping = 14;
     Pong pong = 15;
+
+    /* Flow control of streaming replies (docs/flow-control.md). Only for
+       peers that announced the capability: others cannot parse these. */
+    CallCredit call_credit = 16;
+    CallCancel call_cancel = 17;
   }
 }
 
@@ -110,6 +115,9 @@ message CallRequest {
   string request_id = 3;
   bytes data = 4;
   bool no_reply = 5;
+  /* Bytes of replies the caller takes before it grants more with CallCredit.
+     0: no flow control. */
+  uint32 credit = 6;
 }
 
 message CallReply {
@@ -117,6 +125,19 @@ message CallReply {
   CallReplyCode code = 2;
   CallReplyType reply_type = 3;
   bytes data = 4;
+  /* Set by the router: the reply was counted against the caller's credit. */
+  bool flow_control = 5;
+}
+
+/* Caller to handler: `credit` more bytes of replies to `request_id` may be sent. */
+message CallCredit {
+  string request_id = 1;
+  uint32 credit = 2;
+}
+
+/* Caller to handler: nobody reads the replies to `request_id` any more. */
+message CallCancel {
+  string request_id = 1;
 }
 
 message SubscribeRequest {
@@ -155,4 +176,6 @@ message Hello {
   string name = 1;
   string version = 2;
   bytes instance_id = 3;
+  /* Bit set of what the peer supports. Bit 0: flow control of streaming replies. */
+  uint32 capabilities = 4;
 }

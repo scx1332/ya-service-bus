@@ -9,13 +9,15 @@ use std::{
     collections::{HashMap, VecDeque},
     convert::TryInto,
     pin::Pin,
+    task::{Poll, Waker},
 };
 
 use ya_sb_proto::codec::{GsbMessage, ProtocolError};
 use ya_sb_proto::{
-    BroadcastReplyCode, BroadcastRequest, CallReply, CallReplyCode, CallReplyType, CallRequest,
-    RegisterReplyCode, RegisterRequest, SubscribeReplyCode, SubscribeRequest, UnregisterReplyCode,
-    UnregisterRequest, UnsubscribeReplyCode, UnsubscribeRequest,
+    flow, BroadcastReplyCode, BroadcastRequest, CallCancel, CallCredit, CallReply, CallReplyCode,
+    CallReplyType, CallRequest, RegisterReplyCode, RegisterRequest, SubscribeReplyCode,
+    SubscribeRequest, UnregisterReplyCode, UnregisterRequest, UnsubscribeReplyCode,
+    UnsubscribeRequest,
 };
 use ya_sb_util::writer::*;
 
@@ -173,6 +175,63 @@ impl<
 
 type TransportWriter<W> = SinkWrite<GsbMessage, W>;
 type ReplyQueue = VecDeque<oneshot::Sender<Result<(), Error>>>;
+type Reply = Result<ResponseChunk, Error>;
+
+/// The credit a streaming call asks for (see `docs/flow-control.md`):
+/// `GSB_STREAM_WINDOW` bytes, by default `flow::DEFAULT_WINDOW`. With `0`
+/// the calls of this process do not ask for flow control.
+fn stream_window() -> u32 {
+    std::env::var("GSB_STREAM_WINDOW")
+        .ok()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or(flow::DEFAULT_WINDOW)
+        .min(flow::MAX_WINDOW)
+}
+
+/// A call made on this connection that waits for its replies.
+struct PendingCall {
+    reply: mpsc::Sender<Reply>,
+    /// Set for a streaming call.
+    stream: Option<Box<InStream>>,
+}
+
+/// The caller's side of a streaming call.
+struct InStream {
+    /// The credit the request asked for.
+    window: u32,
+    /// Whether the stream is under flow control, known from its first reply.
+    flow: Option<bool>,
+    /// What the handler may still send, as far as this side can tell.
+    left: i64,
+    /// What was handed over to the reader and not granted back yet.
+    consumed: i64,
+    /// Replies the reader has no room for yet, each with its cost.
+    queue: VecDeque<(Reply, i64)>,
+    /// The last reply came (it may still wait in the queue).
+    ended: bool,
+}
+
+impl InStream {
+    fn new(window: u32) -> Self {
+        InStream {
+            window,
+            flow: None,
+            left: window as i64,
+            consumed: 0,
+            queue: Default::default(),
+            ended: false,
+        }
+    }
+}
+
+/// The handler's side of a streaming call under flow control.
+struct OutStream {
+    /// What the handler may still send; it sends while this is above zero.
+    credit: i64,
+    /// The handler's reply stream, when it waits for credit.
+    waker: Option<Waker>,
+    task: SpawnHandle,
+}
 
 struct Connection<W, H>
 where
@@ -184,8 +243,11 @@ where
     unregister_reply: ReplyQueue,
     subscribe_reply: ReplyQueue,
     unsubscribe_reply: ReplyQueue,
-    call_reply: HashMap<String, mpsc::Sender<Result<ResponseChunk, Error>>>,
+    call_reply: HashMap<String, PendingCall>,
     broadcast_reply: ReplyQueue,
+    /// Calls under flow control that the handler of this connection serves.
+    served: HashMap<String, OutStream>,
+    stream_window: u32,
     handler: H,
     client_info: ClientInfo,
     server_info: Option<ya_sb_proto::Hello>,
@@ -233,10 +295,17 @@ where
             unsubscribe_reply: Default::default(),
             call_reply: Default::default(),
             broadcast_reply: Default::default(),
+            served: Default::default(),
+            stream_window: stream_window(),
             handler,
             client_info,
             server_info: Default::default(),
         }
+    }
+
+    /// Whether the router said it supports flow control.
+    fn flow_control(&self) -> bool {
+        self.server_info.as_ref().is_some_and(flow::supported)
     }
 
     fn handle_unregister_reply(
@@ -327,6 +396,7 @@ where
         caller: String,
         address: String,
         data: Vec<u8>,
+        credit: u32,
         ctx: &mut <Self as Actor>::Context,
     ) {
         log::trace!(
@@ -335,12 +405,17 @@ where
             address,
             request_id
         );
+        // Under flow control the handler's replies are taken only while the
+        // caller has given credit for them.
+        let flow = credit > 0 && self.flow_control();
+        let served_id = flow.then(|| request_id.clone());
         let eos_request_id = request_id.clone();
         let do_call = self
             .handler
             .do_call(request_id.clone(), caller, address, data, false)
             .into_actor(self)
             .fold(false, move |_got_eos, r, act: &mut Self, _ctx| {
+                let stream_id = &request_id;
                 let request_id = request_id.clone();
                 let (got_eos, reply) = match r {
                     Ok(data) => {
@@ -353,6 +428,7 @@ where
                                 code,
                                 reply_type,
                                 data: data.into_vec(),
+                                ..Default::default()
                             },
                         )
                     }
@@ -367,27 +443,76 @@ where
                                 code,
                                 reply_type,
                                 data,
+                                ..Default::default()
                             },
                         )
                     }
                 };
+                let cost = flow::cost(&reply);
                 // TODO: handle write error
                 let _ = act.writer.write(GsbMessage::CallReply(reply));
-                fut::ready(got_eos)
+                let credit = match flow && !got_eos && !act.spend_credit(stream_id, cost) {
+                    true => future::Either::Right(CreditReady(stream_id.clone())),
+                    false => future::Either::Left(fut::ready(())),
+                };
+                credit.map(move |(), _act, _ctx| got_eos)
             })
-            .then(|got_eos, act, _ctx| {
+            .then(move |got_eos, act, _ctx| {
+                if flow {
+                    let _ = act.served.remove(&eos_request_id);
+                }
                 if !got_eos {
                     let _ = act.writer.write(GsbMessage::CallReply(CallReply {
                         request_id: eos_request_id,
                         code: 0,
                         reply_type: 0,
                         data: Default::default(),
+                        ..Default::default()
                     }));
                 }
                 fut::ready(())
             });
         //do_call.spawn(ctx);
-        ctx.spawn(do_call);
+        // The handler is first polled after this function returns.
+        let task = ctx.spawn(do_call);
+        if let Some(request_id) = served_id {
+            let stream = OutStream {
+                credit: credit.min(flow::MAX_WINDOW) as i64,
+                waker: None,
+                task,
+            };
+            let _ = self.served.insert(request_id, stream);
+        }
+    }
+
+    /// Takes the cost of a reply off the credit of its stream. Says whether
+    /// the handler may send more.
+    fn spend_credit(&mut self, request_id: &str, cost: i64) -> bool {
+        match self.served.get_mut(request_id) {
+            Some(stream) => {
+                stream.credit -= cost;
+                stream.credit > 0
+            }
+            // Cancelled.
+            None => false,
+        }
+    }
+
+    fn handle_credit(&mut self, request_id: &str, credit: u32) {
+        if let Some(stream) = self.served.get_mut(request_id) {
+            stream.credit = (stream.credit + credit as i64).min(flow::MAX_WINDOW as i64);
+            if let Some(waker) = stream.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    /// The caller of a stream is gone: drops the handler's reply stream.
+    fn handle_cancel(&mut self, request_id: &str, ctx: &mut <Self as Actor>::Context) {
+        if let Some(stream) = self.served.remove(request_id) {
+            log::debug!("call {} cancelled by its caller", request_id);
+            ctx.cancel_future(stream.task);
+        }
     }
 
     fn handle_push_request(
@@ -414,12 +539,17 @@ where
 
     fn handle_reply(
         &mut self,
-        request_id: String,
-        code: i32,
-        reply_type: i32,
-        data: Vec<u8>,
+        reply: CallReply,
         ctx: &mut <Self as Actor>::Context,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let cost = flow::cost(&reply);
+        let CallReply {
+            request_id,
+            code,
+            reply_type,
+            data,
+            flow_control,
+        } = reply;
         log::trace!(
             "handling reply for request_id={}, code={}, reply_type={}",
             request_id,
@@ -434,10 +564,9 @@ where
         };
 
         let is_full = chunk.is_full();
+        let flow_control = flow_control && self.flow_control();
 
-        if let Some(r) = self.call_reply.get_mut(&request_id) {
-            // TODO: check error
-            let mut r = (*r).clone();
+        if let Some(pending) = self.call_reply.get_mut(&request_id) {
             let code: CallReplyCode = code.try_into()?;
             let item = match code {
                 CallReplyCode::CallReplyOk => Ok(chunk),
@@ -448,6 +577,16 @@ where
                     Err(Error::GsbFailure(String::from_utf8(chunk.into_bytes())?))
                 }
             };
+            if let Some(stream) = pending.stream.as_mut() {
+                // The first reply tells if the router and the handler took
+                // the stream under flow control.
+                if *stream.flow.get_or_insert(flow_control && stream.window > 0) {
+                    self.queue_reply(request_id, item, cost, is_full, ctx);
+                    return Ok(());
+                }
+            }
+            // TODO: check error
+            let mut r = pending.reply.clone();
             ctx.wait(
                 async move {
                     let s = r.send(item);
@@ -465,6 +604,172 @@ where
         }
 
         Ok(())
+    }
+
+    /// A reply of a stream under flow control goes to the reader if it has
+    /// room, else to the queue of the stream; the connection reads on
+    /// either way. The queue cannot grow beyond the window, as the handler
+    /// gets new credit only for what the reader was given (`delivered`).
+    fn queue_reply(
+        &mut self,
+        request_id: String,
+        item: Reply,
+        cost: i64,
+        last: bool,
+        ctx: &mut <Self as Actor>::Context,
+    ) {
+        let (pending, stream) = match self.call_reply.get_mut(&request_id) {
+            Some(PendingCall {
+                reply,
+                stream: Some(stream),
+            }) => (reply, stream),
+            _ => return,
+        };
+        if stream.ended {
+            return;
+        }
+        // An error that ends the stream needs no credit: that is how the
+        // router ends a stream whose handler is gone.
+        let (item, cost) = if stream.left > 0 || (last && item.is_err()) {
+            stream.left -= cost;
+            stream.ended = last;
+            (item, cost)
+        } else {
+            log::warn!("call {}: more replies than credit, dropping", request_id);
+            stream.ended = true;
+            let _ = self.writer.write(GsbMessage::CallCancel(CallCancel {
+                request_id: request_id.clone(),
+            }));
+            let error = "flow control: more replies than credit";
+            (Err(Error::GsbFailure(error.into())), 0)
+        };
+        if !stream.queue.is_empty() {
+            return stream.queue.push_back((item, cost));
+        }
+        let last = stream.ended;
+        match pending.try_send(item) {
+            Ok(()) => self.delivered(&request_id, cost, last),
+            Err(e) if e.is_full() => {
+                stream.queue.push_back((e.into_inner(), cost));
+                ctx.spawn(Deliver(request_id));
+            }
+            Err(_) => self.reader_gone(&request_id),
+        }
+    }
+
+    /// The reader of a stream under flow control was given a reply: grants
+    /// the handler as much again, once that is worth a message.
+    fn delivered(&mut self, request_id: &str, cost: i64, last: bool) {
+        if last {
+            let _ = self.call_reply.remove(request_id);
+            return;
+        }
+        if let Some(stream) = self
+            .call_reply
+            .get_mut(request_id)
+            .and_then(|pending| pending.stream.as_mut())
+        {
+            stream.consumed += cost;
+            if stream.consumed >= stream.window as i64 / 2 && !stream.ended {
+                let credit = stream.consumed.min(u32::MAX as i64);
+                stream.consumed -= credit;
+                stream.left += credit;
+                let _ = self.writer.write(GsbMessage::CallCredit(CallCredit {
+                    request_id: request_id.into(),
+                    credit: credit as u32,
+                }));
+            }
+        }
+    }
+
+    /// The reader dropped a stream under flow control: its handler is told
+    /// to stop, unless it is done already.
+    fn reader_gone(&mut self, request_id: &str) {
+        let ended = match self.call_reply.remove(request_id) {
+            Some(pending) => pending.stream.is_some_and(|stream| stream.ended),
+            None => return,
+        };
+        log::debug!("call {}: reply stream dropped by its reader", request_id);
+        if !ended {
+            let _ = self.writer.write(GsbMessage::CallCancel(CallCancel {
+                request_id: request_id.into(),
+            }));
+        }
+    }
+}
+
+/// Done when the handler of a call under flow control has credit again.
+struct CreditReady(String);
+
+impl<W, H> ActorFuture<Connection<W, H>> for CreditReady
+where
+    W: Sink<GsbMessage, Error = ProtocolError> + Unpin + 'static,
+    H: CallRequestHandler + 'static,
+{
+    type Output = ();
+
+    fn poll(
+        self: Pin<&mut Self>,
+        act: &mut Connection<W, H>,
+        _ctx: &mut Context<Connection<W, H>>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<()> {
+        match act.served.get_mut(&self.0) {
+            Some(stream) if stream.credit > 0 => Poll::Ready(()),
+            Some(stream) => {
+                stream.waker = Some(task.waker().clone());
+                Poll::Pending
+            }
+            // The call was cancelled, and this future with it.
+            None => Poll::Pending,
+        }
+    }
+}
+
+/// Hands the queued replies of a stream under flow control over to its
+/// reader as it makes room. Runs while the queue is not empty.
+struct Deliver(String);
+
+impl<W, H> ActorFuture<Connection<W, H>> for Deliver
+where
+    W: Sink<GsbMessage, Error = ProtocolError> + Unpin + 'static,
+    H: CallRequestHandler + 'static,
+{
+    type Output = ();
+
+    fn poll(
+        self: Pin<&mut Self>,
+        act: &mut Connection<W, H>,
+        _ctx: &mut Context<Connection<W, H>>,
+        task: &mut std::task::Context<'_>,
+    ) -> Poll<()> {
+        let request_id = &self.0;
+        loop {
+            let (reply, stream) = match act.call_reply.get_mut(request_id) {
+                Some(PendingCall {
+                    reply,
+                    stream: Some(stream),
+                }) if !stream.queue.is_empty() => (reply, stream),
+                _ => return Poll::Ready(()),
+            };
+            match reply.poll_ready(task) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => (),
+                Poll::Ready(Err(_)) => {
+                    act.reader_gone(request_id);
+                    return Poll::Ready(());
+                }
+            }
+            let (item, cost) = stream.queue.pop_front().unwrap();
+            let last = stream.ended && stream.queue.is_empty();
+            match reply.start_send(item) {
+                Ok(()) => act.delivered(request_id, cost, last),
+                Err(_) => {
+                    act.reader_gone(request_id);
+                    return Poll::Ready(());
+                }
+            }
+        }
     }
 }
 
@@ -486,6 +791,7 @@ where
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
             instance_id: self.client_info.instance_id.clone(),
+            capabilities: flow::CAPABILITY,
         };
 
         let _ = self.writer.write(GsbMessage::Hello(hello));
@@ -493,6 +799,31 @@ where
 
     fn stopped(&mut self, _ctx: &mut Self::Context) {
         log::info!("stopped connection to gsb");
+        // A reply stream cut short ends with an error, not as if complete.
+        // What already came goes to its reader first; that may take as long
+        // as the reader likes, so it does not happen here.
+        for (_, pending) in self.call_reply.drain() {
+            let stream = match pending.stream {
+                Some(stream) => stream,
+                None => continue,
+            };
+            let mut rest: Vec<Reply> = stream.queue.into_iter().map(|(item, _)| item).collect();
+            if !stream.ended {
+                let lost = "connection to the service bus lost";
+                rest.push(Err(Error::GsbFailure(lost.into())));
+            }
+            if rest.is_empty() {
+                continue;
+            }
+            let mut reply = pending.reply;
+            let _ = Arbiter::current().spawn(async move {
+                for item in rest {
+                    if reply.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         self.handler.on_disconnect();
     }
 }
@@ -595,15 +926,24 @@ where
                 if r.no_reply {
                     self.handle_push_request(r.request_id, r.caller, r.address, r.data, ctx)
                 } else {
-                    self.handle_call_request(r.request_id, r.caller, r.address, r.data, ctx)
+                    self.handle_call_request(
+                        r.request_id,
+                        r.caller,
+                        r.address,
+                        r.data,
+                        r.credit,
+                        ctx,
+                    )
                 }
             }
             GsbMessage::CallReply(r) => {
-                if let Err(e) = self.handle_reply(r.request_id, r.code, r.reply_type, r.data, ctx) {
+                if let Err(e) = self.handle_reply(r, ctx) {
                     log::error!("error on call reply processing: {}", e);
                     ctx.stop();
                 }
             }
+            GsbMessage::CallCredit(r) => self.handle_credit(&r.request_id, r.credit),
+            GsbMessage::CallCancel(r) => self.handle_cancel(&r.request_id, ctx),
             GsbMessage::BroadcastRequest(r) => {
                 self.handler.handle_event(r.caller, r.topic, r.data);
             }
@@ -659,7 +999,11 @@ where
             None
         } else {
             let (tx, rx) = mpsc::channel(1);
-            let _ = self.call_reply.insert(request_id.clone(), tx);
+            let pending = PendingCall {
+                reply: tx,
+                stream: None,
+            };
+            let _ = self.call_reply.insert(request_id.clone(), pending);
             Some(rx)
         };
 
@@ -670,6 +1014,7 @@ where
             address,
             data,
             no_reply,
+            ..Default::default()
         }));
 
         match rx {
@@ -700,8 +1045,16 @@ where
 
     fn handle(&mut self, msg: RpcRawStreamCall, _ctx: &mut Self::Context) -> Self::Result {
         let request_id = format!("{}", gen_id());
-        let rx = msg.reply;
-        let _ = self.call_reply.insert(request_id.clone(), rx);
+        // Asks for flow control, unless the router is known not to have it.
+        let credit = match &self.server_info {
+            Some(hello) if !flow::supported(hello) => 0,
+            _ => self.stream_window,
+        };
+        let pending = PendingCall {
+            reply: msg.reply,
+            stream: Some(Box::new(InStream::new(credit))),
+        };
+        let _ = self.call_reply.insert(request_id.clone(), pending);
         let caller = msg.caller;
         let address = msg.addr;
         let data = msg.body;
@@ -712,6 +1065,7 @@ where
             address,
             data,
             no_reply: false,
+            credit,
         }));
         ActorResponse::reply(Ok(()))
     }

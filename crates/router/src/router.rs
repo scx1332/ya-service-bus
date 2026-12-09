@@ -74,6 +74,7 @@ impl InstanceConfig {
             instance_id: self.instance_id.as_bytes().to_vec(),
             name: self.name.clone(),
             version: self.version.clone(),
+            capabilities: flow::CAPABILITY,
         }
     }
 

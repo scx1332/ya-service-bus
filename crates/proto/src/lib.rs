@@ -11,6 +11,36 @@ mod gsb_api {
 #[cfg(feature = "with-codec")]
 pub mod codec;
 
+/// Flow control of streaming replies, see `docs/flow-control.md`.
+pub mod flow {
+    use super::CallReply;
+
+    /// The bit of `Hello::capabilities` of a peer that supports flow control.
+    pub const CAPABILITY: u32 = 1;
+
+    /// Credit, in bytes, a caller gives the handler of a streaming call to
+    /// start with, unless told otherwise.
+    pub const DEFAULT_WINDOW: u32 = 1024 * 1024;
+
+    /// The most credit the handler of a stream can have.
+    pub const MAX_WINDOW: u32 = 16 * 1024 * 1024;
+
+    /// What a reply costs in addition to its data.
+    pub const REPLY_OVERHEAD: u32 = 128;
+
+    /// The credit a reply takes.
+    #[inline]
+    pub fn cost(reply: &CallReply) -> i64 {
+        reply.data.len() as i64 + REPLY_OVERHEAD as i64
+    }
+
+    /// Whether a peer that said `hello` supports flow control.
+    #[inline]
+    pub fn supported(hello: &super::Hello) -> bool {
+        hello.capabilities & CAPABILITY != 0
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 #[error("invalid value: {0}")]
 pub struct EnumError(pub i32);

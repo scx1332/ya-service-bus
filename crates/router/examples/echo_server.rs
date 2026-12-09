@@ -23,6 +23,7 @@ async fn run_server(args: Args) -> anyhow::Result<()> {
         name: "echo-server".to_string(),
         version: "0.0".to_string(),
         instance_id: vec![1, 2, 3, 4],
+        ..Default::default()
     };
     writer
         .send(GsbMessage::Hello(hello))
@@ -97,6 +98,7 @@ async fn run_server(args: Args) -> anyhow::Result<()> {
                         code: CallReplyCode::CallReplyOk as i32,
                         reply_type: CallReplyType::Full as i32,
                         data: msg.data,
+                        ..Default::default()
                     }
                     .into()))
                 }
