@@ -49,6 +49,7 @@ pub async fn tls_connect(
             .with_no_client_auth(),
     ));
     let sock = TcpStream::connect(&addr).await?;
+    sock.set_nodelay(true)?;
     let io = connector
         .connect(ServerName::IpAddress(sock.peer_addr()?.ip().into()), sock)
         .await?;

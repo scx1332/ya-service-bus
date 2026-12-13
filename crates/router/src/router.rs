@@ -153,6 +153,7 @@ impl InstanceConfig {
                     let router = router.clone();
                     async move {
                         let addr = sock.peer_addr()?;
+                        sock.set_nodelay(true)?;
                         let tls_sock = acceptor.accept(sock).await?;
                         let (tls_input, tls_output) = tokio::io::split(tls_sock);
                         let _connection = super::connection::connection(
@@ -192,6 +193,7 @@ impl InstanceConfig {
                     let router = router.clone();
                     async move {
                         let addr = sock.peer_addr()?;
+                        sock.set_nodelay(true)?;
                         let (input, output) = sock.into_split();
 
                         let _connection =

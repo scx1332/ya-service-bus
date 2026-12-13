@@ -114,6 +114,7 @@ pub async fn tcp_connect(
     impl Stream<Item = Result<GsbMessage, ProtocolError>>,
 ) {
     let sock = TcpStream::connect(&addr).await.expect("Connect failed");
+    sock.set_nodelay(true).expect("set_nodelay failed");
     let framed = tokio_util::codec::Framed::new(sock, GsbMessageCodec::default());
     framed.split()
 }

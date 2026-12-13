@@ -1414,6 +1414,9 @@ pub type TcpTransport =
 
 pub async fn tcp(addr: impl tokio::net::ToSocketAddrs) -> Result<TcpTransport, std::io::Error> {
     let s = tokio::net::TcpStream::connect(addr).await?;
+    // Messages are written whole; Nagle would hold a small one back until the
+    // previous one is acknowledged (about 40 ms with delayed ACKs).
+    s.set_nodelay(true)?;
     Ok(tokio_util::codec::Framed::new(
         s,
         ya_sb_proto::codec::GsbMessageCodec::default(),
@@ -1445,6 +1448,7 @@ mod tls {
                 .with_no_client_auth(),
         ));
         let sock = TcpStream::connect(&addr).await?;
+        sock.set_nodelay(true)?;
         let io = connector
             .connect(ServerName::IpAddress(sock.peer_addr()?.ip().into()), sock)
             .await?;
