@@ -182,6 +182,9 @@ mod raw_actor {
         }
     }
 
+    /// How often a silent stream's caller is looked for.
+    const CALLER_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
     impl<H: Unpin + 'static, S: RawStreamHandler + Unpin + 'static> Handler<RpcRawStreamCall>
         for RawHandlerActor<H, S>
     {
@@ -199,7 +202,18 @@ mod raw_actor {
             ctx.spawn(
                 async move {
                     futures::pin_mut!(stream);
-                    while let Some(item) = stream.next().await {
+                    loop {
+                        // A sender is not woken when its receiver is
+                        // dropped: while the stream is silent, look now and
+                        // then whether the caller left, or the stream would
+                        // stay for as long as it says nothing.
+                        let next = tokio::time::timeout(CALLER_CHECK, stream.next());
+                        let item = match next.await {
+                            Ok(Some(item)) => item,
+                            Ok(None) => break,
+                            Err(_) if reply.is_closed() => break,
+                            Err(_) => continue,
+                        };
                         let failed = item.is_err();
                         if reply.send(item).await.is_err() || failed {
                             break;
