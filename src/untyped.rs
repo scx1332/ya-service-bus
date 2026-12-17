@@ -191,12 +191,23 @@ mod raw_actor {
             let stream =
                 self.stream_handler
                     .handle(&msg.caller, &msg.addr, msg.body.as_ref(), false);
-            let sink = msg
-                .reply
-                .sink_map_err(|e| Error::GsbFailure(e.to_string()))
-                .with(|r| futures::future::ready(Ok(Ok(r))));
+            let mut reply = msg.reply;
 
-            ctx.spawn(stream.forward(sink).map(|_| ()).into_actor(self));
+            // An error of the handler's stream is the caller's last item.
+            // (`forward` would stop at the error and drop it, and the caller
+            // could not tell a stream that broke from one that finished.)
+            ctx.spawn(
+                async move {
+                    futures::pin_mut!(stream);
+                    while let Some(item) = stream.next().await {
+                        let failed = item.is_err();
+                        if reply.send(item).await.is_err() || failed {
+                            break;
+                        }
+                    }
+                }
+                .into_actor(self),
+            );
             Ok(())
         }
     }
